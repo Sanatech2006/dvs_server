@@ -31,5 +31,5 @@ class StaffManagementAdmin(admin.ModelAdmin):
 class StaffMasterAdmin(admin.ModelAdmin):
     """Admin configuration for staff master records."""
 
-    list_display = ('staff_id', 'staff_name', 'department_code')
+    list_display = ('staff_id', 'staff_name', 'department_code', 'user', 'created_at')
     search_fields = ('staff_id', 'staff_name', 'department_code')

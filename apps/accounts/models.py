@@ -48,9 +48,16 @@ class StaffManagement(TimeStampedModel):
         return f'{self.staff_id} - {self.staff_name}'
 
 
-class StaffMaster(models.Model):
-    """Master table for pre-registered staff records."""
+class StaffMaster(TimeStampedModel):
+    """Master table for pre-registered staff / examiner records."""
 
+    user = models.OneToOneField(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='staff_master',
+    )
     staff_id = models.CharField(max_length=50, unique=True)
     staff_name = models.CharField(max_length=255)
     department_code = models.CharField(max_length=50, db_index=True)
@@ -58,6 +65,7 @@ class StaffMaster(models.Model):
 
     class Meta:
         db_table = 'staff_master'
+        ordering = ['staff_id']
 
     def __str__(self) -> str:
         return f'{self.staff_id} - {self.staff_name}'

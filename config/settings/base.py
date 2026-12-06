@@ -10,6 +10,18 @@ BASE_DIR = Path(__file__).resolve().parent.parent.parent
 
 load_dotenv(BASE_DIR / '.env', override=False)
 
+if os.name == 'nt' and os.getenv('PSYCOPG_IMPL', '').strip().lower() == 'python':
+    _pg_root = Path('C:/Program Files/PostgreSQL')
+    if _pg_root.exists():
+        for _bin_dir in sorted(_pg_root.glob('*/bin'), reverse=True):
+            if (_bin_dir / 'libpq.dll').exists():
+                _bin_str = str(_bin_dir)
+                if _bin_str not in os.environ.get('PATH', ''):
+                    os.environ['PATH'] = _bin_str + os.pathsep + os.environ.get('PATH', '')
+                if hasattr(os, 'add_dll_directory'):
+                    os.add_dll_directory(_bin_str)
+                break
+
 
 def get_env_bool(name: str, default: bool = False) -> bool:
     """Parse a boolean environment variable."""

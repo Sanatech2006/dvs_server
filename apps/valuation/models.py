@@ -109,16 +109,32 @@ class PacketMaster(TimeStampedModel):
 
 
 class ExaminerAssignment(TimeStampedModel):
-    """Assignment of a packet to an examiner user."""
+    """Script-level assignment of an uploaded answer script to a StaffMaster examiner."""
 
-    packet = models.OneToOneField(
+    class AssignmentMode(models.TextChoices):
+        PACKET = 'PACKET', 'Entire Packet'
+        SELECTED = 'SELECTED', 'Selected Scripts'
+
+    answer_script = models.ForeignKey(
+        'AnswerScriptUpload',
+        on_delete=models.CASCADE,
+        related_name='assignments',
+    )
+    packet = models.ForeignKey(
         PacketMaster,
         on_delete=models.CASCADE,
-        related_name='examiner_assignment',
+        related_name='examiner_assignments',
+    )
+    staff = models.ForeignKey(
+        'accounts.StaffMaster',
+        on_delete=models.PROTECT,
+        related_name='script_assignments',
     )
     examiner = models.ForeignKey(
         settings.AUTH_USER_MODEL,
-        on_delete=models.PROTECT,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
         related_name='examiner_assignments',
     )
     assigned_by = models.ForeignKey(
@@ -126,15 +142,71 @@ class ExaminerAssignment(TimeStampedModel):
         on_delete=models.SET_NULL,
         null=True,
         blank=True,
-        related_name='assigned_packets',
+        related_name='assigned_scripts',
     )
     assigned_date = models.DateField(default=timezone.localdate)
+    assigned_at = models.DateTimeField(auto_now_add=True)
+    assignment_mode = models.CharField(
+        max_length=20,
+        choices=AssignmentMode.choices,
+        default=AssignmentMode.SELECTED,
+    )
+    is_active = models.BooleanField(default=True, db_index=True)
+    unassigned_at = models.DateTimeField(null=True, blank=True)
+    unassigned_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='unassigned_scripts',
+    )
+    remarks = models.TextField(blank=True, default='')
 
     class Meta:
         db_table = 'examiner_assignment'
+        ordering = ['-assigned_at', '-id']
+        indexes = [
+            models.Index(fields=['staff', 'is_active'], name='idx_assign_staff_active'),
+            models.Index(fields=['packet', 'is_active'], name='idx_assign_packet_active'),
+        ]
+        constraints = [
+            models.UniqueConstraint(
+                fields=['answer_script'],
+                condition=models.Q(is_active=True),
+                name='uq_active_assignment_per_script',
+            ),
+        ]
+
+    def clean(self) -> None:
+        super().clean()
+        if self.answer_script_id:
+            if not self.packet_id:
+                self.packet = self.answer_script.packet
+            elif self.answer_script.packet_id != self.packet_id:
+                raise ValidationError({
+                    'packet': 'Assignment packet must match the answer script packet.',
+                })
+        if self.packet_id and self.staff_id:
+            packet_dept = self.packet.course.department_code.strip().upper()
+            staff_dept = self.staff.department_code.strip().upper()
+            if packet_dept != staff_dept:
+                raise ValidationError({
+                    'staff': (
+                        f"Examiner department '{self.staff.department_code}' does not match "
+                        f"packet department '{self.packet.course.department_code}'."
+                    ),
+                })
+
+    def save(self, *args, **kwargs):
+        if self.answer_script_id and not self.packet_id:
+            self.packet_id = self.answer_script.packet_id
+        if self.staff_id and not self.examiner_id and self.staff.user_id:
+            self.examiner_id = self.staff.user_id
+        super().save(*args, **kwargs)
 
     def __str__(self) -> str:
-        return f'{self.packet.packet_number} -> {self.examiner.username}'
+        state = 'Active' if self.is_active else 'History'
+        return f'{self.packet.packet_number} / {self.answer_script.student.register_number} -> {self.staff.staff_id} ({state})'
 
 
 class AnswerScriptUpload(TimeStampedModel):
@@ -159,6 +231,15 @@ class AnswerScriptUpload(TimeStampedModel):
         upload_to='answer_scripts/%Y/%m/',
         validators=[FileExtensionValidator(allowed_extensions=['pdf'])],
     )
+    original_filename = models.CharField(max_length=255, blank=True, default='')
+    file_size_bytes = models.PositiveIntegerField(default=0)
+    uploaded_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='uploaded_scripts',
+    )
     evaluation_status = models.CharField(
         max_length=20,
         choices=EvaluationStatus.choices,
@@ -169,6 +250,7 @@ class AnswerScriptUpload(TimeStampedModel):
 
     class Meta:
         db_table = 'answer_script_upload'
+        ordering = ['packet__packet_number', 'student__register_number']
         constraints = [
             models.UniqueConstraint(
                 fields=['packet', 'student'],
@@ -258,6 +340,9 @@ class AuditLog(models.Model):
     """Audit trail of evaluation actions performed on an answer script."""
 
     class Action(models.TextChoices):
+        SCRIPT_UPLOADED = 'SCRIPT_UPLOADED', 'Script Uploaded'
+        ASSIGNED = 'ASSIGNED', 'Assigned to Examiner'
+        UNASSIGNED = 'UNASSIGNED', 'Unassigned from Examiner'
         DRAFT_SAVED = 'DRAFT_SAVED', 'Draft Saved'
         SUBMITTED = 'SUBMITTED', 'Submitted'
         REOPENED = 'REOPENED', 'Reopened'

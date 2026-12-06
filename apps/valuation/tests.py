@@ -12,6 +12,7 @@ from django.test import TestCase, override_settings
 from django.utils import timezone
 
 from apps.academics.models import CourseMaster, Examination, StudentMaster
+from apps.accounts.models import StaffMaster
 
 from .models import (
     AnswerScriptUpload,
@@ -53,6 +54,19 @@ class ValuationModelsTests(TestCase):
             username='examiner_user',
             password='pw',
             role=User.Role.EXAMINER,
+        )
+        self.examiner_staff = StaffMaster.objects.create(
+            user=self.examiner,
+            staff_id='STF-EX01',
+            staff_name='Examiner User',
+            department_code='CSE',
+            password='hashed-password',
+        )
+        self.second_examiner = StaffMaster.objects.create(
+            staff_id='STF-EX02',
+            staff_name='Second Examiner',
+            department_code='CSE',
+            password='hashed-password',
         )
         self.course = CourseMaster.objects.create(
             course_code='CS301',
@@ -129,19 +143,59 @@ class ValuationModelsTests(TestCase):
                     number_of_answer_scripts=0,
                 )
 
-    def test_examiner_assignment_unique_packet(self):
-        assignment = ExaminerAssignment.objects.create(
+    def test_examiner_assignment_supports_splitting_packet_and_history(self):
+        student2 = StudentMaster.objects.create(
+            register_number='24CS002',
+            course_code='CS301',
             packet=self.packet,
+        )
+        script2 = AnswerScriptUpload.objects.create(
+            packet=self.packet,
+            student=student2,
+            answer_script_pdf=SimpleUploadedFile('24CS002.pdf', b'%PDF-1.4 test 2', content_type='application/pdf'),
+        )
+
+        # Split same packet across two examiners
+        a1 = ExaminerAssignment.objects.create(
+            answer_script=self.script,
+            packet=self.packet,
+            staff=self.examiner_staff,
             examiner=self.examiner,
             assigned_by=self.admin,
+            is_active=True,
         )
-        self.assertEqual(assignment.packet, self.packet)
+        a2 = ExaminerAssignment.objects.create(
+            answer_script=script2,
+            packet=self.packet,
+            staff=self.second_examiner,
+            assigned_by=self.admin,
+            is_active=True,
+        )
+        self.assertEqual(a1.packet, self.packet)
+        self.assertEqual(a2.packet, self.packet)
+
+        # Prevent duplicate active assignment on the same answer_script
         with self.assertRaises(IntegrityError):
             with transaction.atomic():
                 ExaminerAssignment.objects.create(
+                    answer_script=self.script,
                     packet=self.packet,
-                    examiner=self.examiner,
+                    staff=self.second_examiner,
+                    is_active=True,
                 )
+
+        # Deactivating allows preserving history and creating a new active assignment
+        a1.is_active = False
+        a1.unassigned_at = timezone.now()
+        a1.save()
+        a1_reassigned = ExaminerAssignment.objects.create(
+            answer_script=self.script,
+            packet=self.packet,
+            staff=self.second_examiner,
+            is_active=True,
+        )
+        self.assertTrue(a1_reassigned.is_active)
+        self.assertEqual(self.script.assignments.count(), 2)
 
     def test_student_mark_bounds_and_uniqueness(self):
         mark = StudentMark.objects.create(

@@ -48,10 +48,11 @@ class PacketMasterAdmin(admin.ModelAdmin):
 
 @admin.register(ExaminerAssignment)
 class ExaminerAssignmentAdmin(admin.ModelAdmin):
-    """Admin configuration for examiner assignments."""
+    """Admin configuration for examiner script assignments."""
 
-    list_display = ('packet', 'examiner', 'assigned_by', 'assigned_date')
-    search_fields = ('packet__packet_number', 'examiner__username')
+    list_display = ('answer_script', 'packet', 'staff', 'examiner', 'assignment_mode', 'is_active', 'assigned_date')
+    list_filter = ('is_active', 'assignment_mode')
+    search_fields = ('packet__packet_number', 'answer_script__student__register_number', 'staff__staff_id', 'staff__staff_name')
 
 
 @admin.register(AnswerScriptUpload)

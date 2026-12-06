@@ -16,6 +16,21 @@ class CourseMaster(TimeStampedModel):
 
     class Meta:
         db_table = 'course_master'
+        ordering = ['course_code', 'department_code', 'year', 'semester']
+        constraints = [
+            models.UniqueConstraint(
+                fields=['course_code', 'department_code', 'year', 'semester'],
+                name='uq_course_code_dept_year_sem',
+            ),
+            models.CheckConstraint(
+                condition=models.Q(year__gte=1),
+                name='chk_course_year_gte_one',
+            ),
+            models.CheckConstraint(
+                condition=models.Q(semester__gte=1),
+                name='chk_course_semester_gte_one',
+            ),
+        ]
 
     def __str__(self) -> str:
         return f'{self.course_code} - {self.course_title}'
@@ -72,12 +87,28 @@ class StudentMaster(TimeStampedModel):
 
     class Meta:
         db_table = 'student_master'
+        ordering = ['packet_id', 'register_number']
+        indexes = [
+            models.Index(fields=['course_code', 'packet'], name='idx_student_course_packet'),
+        ]
         constraints = [
             models.UniqueConstraint(
                 fields=['register_number', 'packet'],
                 name='uq_student_register_packet',
             ),
         ]
+
+    def clean(self) -> None:
+        super().clean()
+        if self.packet_id and self.course_code:
+            packet_course_code = self.packet.course.course_code.strip().upper()
+            if self.course_code.strip().upper() != packet_course_code:
+                raise ValidationError({
+                    'course_code': (
+                        f"Course code '{self.course_code}' does not match "
+                        f"Packet '{self.packet_id}' course '{self.packet.course.course_code}'."
+                    ),
+                })
 
     def __str__(self) -> str:
         return f'{self.register_number} - {self.course_code} ({self.packet_id})'
