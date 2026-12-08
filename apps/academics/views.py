@@ -34,10 +34,10 @@ def _flatten_errors(field_errors: dict[str, list[str]]) -> list[str]:
 def _evaluate_course_excel(uploaded_file) -> dict:
     parsed_rows = parse_excel_upload(
         uploaded_file,
-        required_columns=['course_code', 'course_title', 'department_code', 'year', 'semester'],
+        required_columns=['course_code', 'course_title', 'department_code'],
         header_aliases=COURSE_HEADER_ALIASES,
     )
-    seen_keys: dict[tuple[str, str, int, int], int] = {}
+    seen_keys: dict[tuple[str, str, int | None, int | None], int] = {}
     rows_result = []
     valid_count = 0
     invalid_count = 0
@@ -54,14 +54,20 @@ def _evaluate_course_excel(uploaded_file) -> dict:
         else:
             invalid_count += 1
 
+        raw_year = raw_data.get('year')
+        raw_semester = raw_data.get('semester')
         rows_result.append({
             'row_number': row_number,
             'data': {
                 'course_code': cleaned['course_code'],
                 'course_title': cleaned['course_title'],
                 'department_code': cleaned['department_code'],
-                'year': cleaned['year'] if cleaned['year'] is not None else raw_data.get('year', ''),
-                'semester': cleaned['semester'] if cleaned['semester'] is not None else raw_data.get('semester', ''),
+                'year': cleaned['year'] if cleaned['year'] is not None else (raw_year if raw_year not in (None, '') else None),
+                'semester': (
+                    cleaned['semester']
+                    if cleaned['semester'] is not None
+                    else (raw_semester if raw_semester not in (None, '') else None)
+                ),
             },
             'is_valid': is_valid,
             'errors': _flatten_errors(errors),
@@ -179,11 +185,19 @@ class CourseDetailView(generics.RetrieveUpdateDestroyAPIView):
         try:
             instance.delete()
         except ProtectedError:
+            has_packets = instance.packets.exists()
+            has_materials = hasattr(instance, 'question_material')
+            if has_packets and has_materials:
+                reason = 'packets and question paper / answer key files are linked to it'
+            elif has_materials:
+                reason = 'question paper or answer key files are linked to it'
+            else:
+                reason = 'packets are linked to it'
             return Response(
                 {
                     'detail': (
                         f"Cannot delete course '{instance.course_code} - {instance.course_title}' "
-                        f"because packets are linked to it."
+                        f"because {reason}."
                     )
                 },
                 status=status.HTTP_400_BAD_REQUEST,
@@ -477,7 +491,12 @@ class CourseBulkDeleteView(APIView):
                 qs.delete()
         except ProtectedError:
             return Response(
-                {'detail': 'One or more selected courses have linked packets and cannot be deleted.'},
+                {
+                    'detail': (
+                        'One or more selected courses have linked packets or question paper / '
+                        'answer key files and cannot be deleted.'
+                    )
+                },
                 status=status.HTTP_400_BAD_REQUEST,
             )
         return Response({'deleted_count': count}, status=status.HTTP_200_OK)

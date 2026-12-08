@@ -4,6 +4,7 @@ from django.contrib import admin
 from .models import (
     AnswerScriptUpload,
     AuditLog,
+    CourseQuestionMaterial,
     EvaluationSummary,
     ExaminerAssignment,
     PacketMaster,
@@ -85,3 +86,17 @@ class AuditLogAdmin(admin.ModelAdmin):
     list_display = ('answer_script', 'action', 'performed_by', 'timestamp')
     list_filter = ('action',)
     search_fields = ('answer_script__packet__packet_number', 'performed_by__username')
+
+
+@admin.register(CourseQuestionMaterial)
+class CourseQuestionMaterialAdmin(admin.ModelAdmin):
+    """Admin configuration for per-course Question Paper and Answer Key uploads."""
+
+    list_display = (
+        'course',
+        'question_paper_original_filename',
+        'question_paper_uploaded_at',
+        'answer_key_original_filename',
+        'answer_key_uploaded_at',
+    )
+    search_fields = ('course__course_code', 'course__course_title', 'course__department_code')

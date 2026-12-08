@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import io
-from decimal import Decimal
+import re
 from pathlib import Path
 from typing import Any
 
@@ -16,6 +16,7 @@ from apps.accounts.models import StaffMaster
 from apps.valuation.models import (
     AnswerScriptUpload,
     AuditLog,
+    CourseQuestionMaterial,
     EvaluationSummary,
     ExaminerAssignment,
     PacketMaster,
@@ -246,6 +247,14 @@ def validate_pdf_file(uploaded_file) -> tuple[bool, str, int]:
     filename = Path(getattr(uploaded_file, 'name', '') or '').name
     if not filename.lower().endswith('.pdf'):
         return False, f"Invalid file extension for '{filename}': only .pdf files are allowed.", 0
+
+    declared_size = getattr(uploaded_file, 'size', None)
+    if isinstance(declared_size, int) and declared_size > MAX_PDF_BYTES:
+        return (
+            False,
+            f"PDF file '{filename}' exceeds the 25 MB size limit.",
+            declared_size,
+        )
 
     raw_bytes = uploaded_file.read()
     if hasattr(uploaded_file, 'seek'):
@@ -759,6 +768,18 @@ def unassign_script_assignment(
     return assignment
 
 
+def _parse_whole_mark(raw_mark: Any, question_number: str) -> int:
+    """Parse and validate a mark entry strictly as a whole integer."""
+    if isinstance(raw_mark, (bool, float)):
+        raise ValueError(f'Marks for {question_number} must be a whole number without decimal places.')
+    if isinstance(raw_mark, int):
+        return raw_mark
+    text = str(raw_mark).strip()
+    if not re.fullmatch(r'-?\d+', text):
+        raise ValueError(f'Marks for {question_number} must be a whole number without decimal places.')
+    return int(text)
+
+
 @transaction.atomic
 def save_examiner_marks(
     *,
@@ -780,6 +801,7 @@ def save_examiner_marks(
         raise ValueError('No question template details are defined for this packet.')
 
     seen_detail_ids: set[int] = set()
+    parsed_marks: list[tuple[QuestionTemplateDetail, int | None]] = []
     for item in marks_items:
         detail_id = int(item['template_detail_id'])
         if detail_id not in template_details:
@@ -791,21 +813,23 @@ def save_examiner_marks(
         detail = template_details[detail_id]
         raw_mark = item.get('marks_obtained')
         if raw_mark in (None, ''):
+            parsed_marks.append((detail, None))
             continue
-        mark_val = Decimal(str(raw_mark))
-        if mark_val < Decimal('0.00'):
+        mark_val = _parse_whole_mark(raw_mark, detail.question_number)
+        if mark_val < 0:
             raise ValueError(f'Marks for {detail.question_number} cannot be negative.')
         if mark_val > detail.marks_per_question:
             raise ValueError(
                 f'Marks for {detail.question_number} ({mark_val}) cannot exceed maximum ({detail.marks_per_question}).'
             )
+        parsed_marks.append((detail, mark_val))
 
     if submit:
         compulsory_ids = {d.id for d in template_details.values() if d.is_compulsory}
         provided_non_null = {
-            int(item['template_detail_id'])
-            for item in marks_items
-            if item.get('marks_obtained') not in (None, '')
+            detail.id
+            for detail, mark_val in parsed_marks
+            if mark_val is not None
         }
         missing_compulsory = [
             template_details[cid].question_number
@@ -817,14 +841,10 @@ def save_examiner_marks(
                 f"Cannot submit evaluation: missing marks for compulsory question(s): {', '.join(sorted(missing_compulsory))}."
             )
 
-    for item in marks_items:
-        detail_id = int(item['template_detail_id'])
-        detail = template_details[detail_id]
-        raw_mark = item.get('marks_obtained')
-        if raw_mark in (None, ''):
+    for detail, mark_val in parsed_marks:
+        if mark_val is None:
             StudentMark.objects.filter(answer_script=answer_script, template_detail=detail).delete()
             continue
-        mark_val = Decimal(str(raw_mark))
         StudentMark.objects.update_or_create(
             answer_script=answer_script,
             template_detail=detail,
@@ -837,15 +857,15 @@ def save_examiner_marks(
     )
     lot_total = sum(
         (m.marks_obtained for m in saved_marks if m.template_detail.category == QuestionTemplateDetail.Category.LOT),
-        Decimal('0.00'),
+        0,
     )
     mot_total = sum(
         (m.marks_obtained for m in saved_marks if m.template_detail.category == QuestionTemplateDetail.Category.MOT),
-        Decimal('0.00'),
+        0,
     )
     hot_total = sum(
         (m.marks_obtained for m in saved_marks if m.template_detail.category == QuestionTemplateDetail.Category.HOT),
-        Decimal('0.00'),
+        0,
     )
     grand_total = lot_total + mot_total + hot_total
 
@@ -883,8 +903,224 @@ def save_examiner_marks(
         'answer_script_id': answer_script.id,
         'evaluation_status': answer_script.evaluation_status,
         'submitted_at': answer_script.submitted_at,
-        'lot_total': str(summary.lot_total),
-        'mot_total': str(summary.mot_total),
-        'hot_total': str(summary.hot_total),
-        'grand_total': str(summary.grand_total),
+        'lot_total': int(summary.lot_total),
+        'mot_total': int(summary.mot_total),
+        'hot_total': int(summary.hot_total),
+        'grand_total': int(summary.grand_total),
     }
+
+
+COURSE_MATERIAL_DOC_LABELS = {
+    CourseQuestionMaterial.DocumentType.QUESTION_PAPER: 'Question Paper',
+    CourseQuestionMaterial.DocumentType.ANSWER_KEY: 'Answer Key',
+}
+
+
+def _delete_storage_file_safe(storage, file_name: str) -> None:
+    """Safely remove a file from Django storage if it exists."""
+    if not file_name:
+        return
+    try:
+        if storage.exists(file_name):
+            storage.delete(file_name)
+    except Exception:
+        pass
+
+
+def get_examiner_active_assignments_queryset(user):
+    """Return active ExaminerAssignment queryset scoped to the given user."""
+    return (
+        ExaminerAssignment.objects.filter(is_active=True)
+        .filter(Q(examiner=user) | Q(staff__user=user))
+    )
+
+
+def get_examiner_assigned_course_ids(user) -> list[int]:
+    """Return distinct CourseMaster IDs actively assigned to an examiner user."""
+    return list(
+        get_examiner_active_assignments_queryset(user)
+        .values_list('packet__course_id', flat=True)
+        .distinct()
+    )
+
+
+def is_examiner_assigned_to_course(user, course_id: int) -> bool:
+    """Return True if the examiner has at least one active assignment for the given course."""
+    return (
+        get_examiner_active_assignments_queryset(user)
+        .filter(packet__course_id=course_id)
+        .exists()
+    )
+
+
+def upsert_course_material(
+    *,
+    course: CourseMaster,
+    question_paper_file: Any = None,
+    answer_key_file: Any = None,
+    user: Any = None,
+) -> tuple[CourseQuestionMaterial, bool]:
+    """
+    Validate and atomically upload/replace a course's Question Paper and/or Answer Key PDFs.
+
+    Returns (material_instance, created).
+    """
+    if question_paper_file is None and answer_key_file is None:
+        raise ValueError('Please select at least one PDF file (Question Paper or Answer Key) to upload.')
+
+    validated_uploads: list[tuple[str, Any, str, int]] = []
+    if question_paper_file is not None:
+        ok, err, size_bytes = validate_pdf_file(question_paper_file)
+        if not ok:
+            raise ValueError(f'Question Paper validation failed: {err}')
+        orig_name = Path(getattr(question_paper_file, 'name', '') or 'question_paper.pdf').name.strip()
+        validated_uploads.append(('question_paper', question_paper_file, orig_name, size_bytes))
+
+    if answer_key_file is not None:
+        ok, err, size_bytes = validate_pdf_file(answer_key_file)
+        if not ok:
+            raise ValueError(f'Answer Key validation failed: {err}')
+        orig_name = Path(getattr(answer_key_file, 'name', '') or 'answer_key.pdf').name.strip()
+        validated_uploads.append(('answer_key', answer_key_file, orig_name, size_bytes))
+
+    new_saved_paths: list[Path] = []
+    obsolete_files: list[tuple[Any, str]] = []
+    created = False
+
+    try:
+        with transaction.atomic():
+            material = (
+                CourseQuestionMaterial.objects.select_for_update()
+                .filter(course=course)
+                .first()
+            )
+            if material is None:
+                material = CourseQuestionMaterial(course=course)
+                created = True
+
+            now = timezone.now()
+            for doc_type, file_obj, orig_name, size_bytes in validated_uploads:
+                if hasattr(file_obj, 'seek'):
+                    file_obj.seek(0)
+                if doc_type == CourseQuestionMaterial.DocumentType.QUESTION_PAPER:
+                    if material.question_paper_file and material.question_paper_file.name:
+                        obsolete_files.append(
+                            (material.question_paper_file.storage, material.question_paper_file.name)
+                        )
+                    material.question_paper_file = file_obj
+                    material.question_paper_original_filename = orig_name[:255]
+                    material.question_paper_size_bytes = size_bytes
+                    material.question_paper_uploaded_by = user
+                    material.question_paper_uploaded_at = now
+                else:
+                    if material.answer_key_file and material.answer_key_file.name:
+                        obsolete_files.append(
+                            (material.answer_key_file.storage, material.answer_key_file.name)
+                        )
+                    material.answer_key_file = file_obj
+                    material.answer_key_original_filename = orig_name[:255]
+                    material.answer_key_size_bytes = size_bytes
+                    material.answer_key_uploaded_by = user
+                    material.answer_key_uploaded_at = now
+
+            material.save()
+
+            for doc_type, *_ in validated_uploads:
+                field_obj = (
+                    material.question_paper_file
+                    if doc_type == CourseQuestionMaterial.DocumentType.QUESTION_PAPER
+                    else material.answer_key_file
+                )
+                if field_obj:
+                    try:
+                        local_path = field_obj.path
+                    except NotImplementedError:
+                        local_path = None
+                    if local_path:
+                        new_saved_paths.append(Path(local_path))
+
+            if obsolete_files:
+                files_to_remove = list(obsolete_files)
+                transaction.on_commit(
+                    lambda: [
+                        _delete_storage_file_safe(storage, fname)
+                        for storage, fname in files_to_remove
+                    ]
+                )
+    except Exception:
+        for path in new_saved_paths:
+            if path.exists():
+                path.unlink(missing_ok=True)
+        raise
+
+    return material, created
+
+
+def delete_course_material_document(
+    *,
+    material: CourseQuestionMaterial,
+    doc_type: str,
+) -> dict[str, Any]:
+    """Delete a single document (question_paper or answer_key) from a CourseQuestionMaterial."""
+    if doc_type not in COURSE_MATERIAL_DOC_LABELS:
+        raise ValueError("Invalid document type. Expected 'question_paper' or 'answer_key'.")
+
+    with transaction.atomic():
+        locked = CourseQuestionMaterial.objects.select_for_update().get(pk=material.pk)
+        course_id = locked.course_id
+
+        if doc_type == CourseQuestionMaterial.DocumentType.QUESTION_PAPER:
+            if not locked.question_paper_file:
+                raise ValueError('No Question Paper is currently uploaded for this course.')
+            old_storage = locked.question_paper_file.storage
+            old_name = locked.question_paper_file.name
+            locked.question_paper_file = None
+            locked.question_paper_original_filename = ''
+            locked.question_paper_size_bytes = 0
+            locked.question_paper_uploaded_by = None
+            locked.question_paper_uploaded_at = None
+        else:
+            if not locked.answer_key_file:
+                raise ValueError('No Answer Key is currently uploaded for this course.')
+            old_storage = locked.answer_key_file.storage
+            old_name = locked.answer_key_file.name
+            locked.answer_key_file = None
+            locked.answer_key_original_filename = ''
+            locked.answer_key_size_bytes = 0
+            locked.answer_key_uploaded_by = None
+            locked.answer_key_uploaded_at = None
+
+        material_deleted = not bool(locked.question_paper_file) and not bool(locked.answer_key_file)
+        if material_deleted:
+            locked.delete()
+        else:
+            locked.save()
+
+        transaction.on_commit(lambda: _delete_storage_file_safe(old_storage, old_name))
+
+    return {
+        'deleted_document': doc_type,
+        'material_deleted': material_deleted,
+        'course_id': course_id,
+    }
+
+
+def delete_entire_course_material(*, material: CourseQuestionMaterial) -> int:
+    """Delete a CourseQuestionMaterial record and clean up both physical PDF files."""
+    with transaction.atomic():
+        locked = CourseQuestionMaterial.objects.select_for_update().get(pk=material.pk)
+        course_id = locked.course_id
+        files_to_remove: list[tuple[Any, str]] = []
+        if locked.question_paper_file and locked.question_paper_file.name:
+            files_to_remove.append((locked.question_paper_file.storage, locked.question_paper_file.name))
+        if locked.answer_key_file and locked.answer_key_file.name:
+            files_to_remove.append((locked.answer_key_file.storage, locked.answer_key_file.name))
+        locked.delete()
+        if files_to_remove:
+            transaction.on_commit(
+                lambda: [
+                    _delete_storage_file_safe(storage, fname)
+                    for storage, fname in files_to_remove
+                ]
+            )
+    return course_id

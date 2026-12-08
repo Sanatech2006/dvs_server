@@ -1,4 +1,6 @@
-"""Views for valuation workflows: templates, packets, PDF upload, assignment, and examiner evaluation."""
+"""Views for valuation workflows: templates, packets, PDF upload, assignment, evaluation, and course materials."""
+from pathlib import Path
+
 from django.db.models import Count, Prefetch, ProtectedError, Q
 from django.http import FileResponse, HttpResponse
 from django.shortcuts import get_object_or_404
@@ -8,12 +10,13 @@ from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from apps.academics.models import StudentMaster
+from apps.academics.models import CourseMaster, StudentMaster
 from apps.accounts.models import StaffMaster
 from apps.core.excel import ExcelParseError, build_excel_template, parse_excel_upload
 from apps.core.permissions import IsAdminRole, IsExaminerRole
 from apps.valuation.models import (
     AnswerScriptUpload,
+    CourseQuestionMaterial,
     EvaluationSummary,
     ExaminerAssignment,
     PacketMaster,
@@ -23,6 +26,7 @@ from apps.valuation.models import (
 from apps.valuation.serializers import (
     AnswerScriptUploadSerializer,
     AuditLogSerializer,
+    CourseMaterialOverviewSerializer,
     ExaminerAssignmentHistorySerializer,
     PacketMasterSerializer,
     QuestionTemplateDetailSerializer,
@@ -30,13 +34,19 @@ from apps.valuation.serializers import (
     StudentMarkSerializer,
 )
 from apps.valuation.services import (
+    COURSE_MATERIAL_DOC_LABELS,
     PACKET_HEADER_ALIASES,
     PACKET_TEMPLATE_COLUMNS,
     assign_scripts_to_examiner,
+    delete_course_material_document,
+    delete_entire_course_material,
     evaluate_script_uploads,
+    get_examiner_active_assignments_queryset,
+    is_examiner_assigned_to_course,
     persist_valid_script_uploads,
     save_examiner_marks,
     unassign_script_assignment,
+    upsert_course_material,
     validate_packet_payload,
 )
 
@@ -128,11 +138,33 @@ class QuestionTemplateListCreateView(generics.ListCreateAPIView):
     permission_classes = [IsAdminRole]
 
     def get_queryset(self):
-        return (
+        qs = (
             QuestionTemplateMaster.objects.prefetch_related('details')
             .annotate(annotated_packets_count=Count('packets'))
-            .order_by('template_name')
         )
+        search = (self.request.query_params.get('search') or '').strip()
+        is_active = (self.request.query_params.get('is_active') or '').strip().lower()
+        if search:
+            qs = qs.filter(
+                Q(template_name__icontains=search)
+                | Q(description__icontains=search)
+            )
+        if is_active == 'true':
+            qs = qs.filter(is_active=True)
+        elif is_active == 'false':
+            qs = qs.filter(is_active=False)
+
+        allowed_ordering = {
+            'template_name', '-template_name',
+            'total_marks', '-total_marks',
+            'is_active', '-is_active',
+            'annotated_packets_count', '-annotated_packets_count',
+            'created_at', '-created_at',
+        }
+        ordering = (self.request.query_params.get('ordering') or '').strip()
+        if ordering in allowed_ordering:
+            return qs.order_by(ordering)
+        return qs.order_by('template_name')
 
     def list(self, request, *args, **kwargs):
         if request.query_params.get('all') == 'true':
@@ -816,7 +848,7 @@ class ExaminerAssignedScriptsView(APIView):
             script = a.answer_script
             try:
                 summary = script.evaluation_summary
-                grand_total = str(summary.grand_total)
+                grand_total = int(summary.grand_total)
             except EvaluationSummary.DoesNotExist:
                 grand_total = None
 
@@ -829,7 +861,7 @@ class ExaminerAssignedScriptsView(APIView):
                 'course_title': a.packet.course.course_title,
                 'department_code': a.packet.course.department_code,
                 'template_name': a.packet.template.template_name,
-                'total_marks': str(a.packet.template.total_marks),
+                'total_marks': int(a.packet.template.total_marks),
                 'evaluation_status': script.evaluation_status,
                 'grand_total': grand_total,
                 'assigned_date': a.assigned_date,
@@ -891,18 +923,18 @@ class ExaminerScriptEvaluationDetailView(APIView):
         try:
             summary_obj = script.evaluation_summary
             summary = {
-                'lot_total': str(summary_obj.lot_total),
-                'mot_total': str(summary_obj.mot_total),
-                'hot_total': str(summary_obj.hot_total),
-                'grand_total': str(summary_obj.grand_total),
+                'lot_total': int(summary_obj.lot_total),
+                'mot_total': int(summary_obj.mot_total),
+                'hot_total': int(summary_obj.hot_total),
+                'grand_total': int(summary_obj.grand_total),
                 'submitted_at': summary_obj.submitted_at,
             }
         except EvaluationSummary.DoesNotExist:
             summary = {
-                'lot_total': '0.00',
-                'mot_total': '0.00',
-                'hot_total': '0.00',
-                'grand_total': '0.00',
+                'lot_total': 0,
+                'mot_total': 0,
+                'hot_total': 0,
+                'grand_total': 0,
                 'submitted_at': None,
             }
 
@@ -914,7 +946,7 @@ class ExaminerScriptEvaluationDetailView(APIView):
             'course_title': script.packet.course.course_title,
             'department_code': script.packet.course.department_code,
             'template_name': script.packet.template.template_name,
-            'total_marks': str(script.packet.template.total_marks),
+            'total_marks': int(script.packet.template.total_marks),
             'evaluation_status': script.evaluation_status,
             'submitted_at': script.submitted_at,
             'questions': questions,
@@ -953,3 +985,289 @@ class ExaminerScriptEvaluationDetailView(APIView):
             return Response({'detail': str(exc)}, status=status.HTTP_400_BAD_REQUEST)
 
         return Response(result, status=status.HTTP_200_OK)
+
+
+def _course_material_queryset():
+    return CourseMaster.objects.select_related(
+        'question_material',
+        'question_material__question_paper_uploaded_by',
+        'question_material__answer_key_uploaded_by',
+    )
+
+
+def _serialize_course_material_overview(course_id: int) -> dict:
+    course_obj = _course_material_queryset().get(pk=course_id)
+    return CourseMaterialOverviewSerializer(course_obj).data
+
+
+class CourseMaterialListCreateView(generics.ListAPIView):
+    """List courses with QP/Answer Key status or upload/replace PDFs for a course (Admin only)."""
+
+    serializer_class = CourseMaterialOverviewSerializer
+    permission_classes = [IsAdminRole]
+    parser_classes = [MultiPartParser, FormParser]
+
+    def get_queryset(self):
+        qs = _course_material_queryset()
+        search = (self.request.query_params.get('search') or '').strip()
+        dept = (self.request.query_params.get('department_code') or '').strip()
+        upload_status = (self.request.query_params.get('upload_status') or '').strip().upper()
+
+        if search:
+            qs = qs.filter(
+                Q(course_code__icontains=search)
+                | Q(course_title__icontains=search)
+                | Q(department_code__icontains=search)
+            )
+        if dept:
+            qs = qs.filter(department_code__iexact=dept)
+
+        has_qp_q = Q(question_material__question_paper_file__isnull=False) & ~Q(
+            question_material__question_paper_file=''
+        )
+        has_key_q = Q(question_material__answer_key_file__isnull=False) & ~Q(
+            question_material__answer_key_file=''
+        )
+
+        if upload_status == 'COMPLETE':
+            qs = qs.filter(has_qp_q & has_key_q)
+        elif upload_status == 'PARTIAL':
+            qs = qs.filter((has_qp_q & ~has_key_q) | (~has_qp_q & has_key_q))
+        elif upload_status == 'UPLOADED':
+            qs = qs.filter(has_qp_q | has_key_q)
+        elif upload_status == 'NOT_UPLOADED':
+            qs = qs.filter(Q(question_material__isnull=True) | (~has_qp_q & ~has_key_q))
+
+        allowed_ordering = {
+            'course_code', '-course_code',
+            'course_title', '-course_title',
+            'department_code', '-department_code',
+            'question_material__updated_at', '-question_material__updated_at',
+        }
+        ordering = (self.request.query_params.get('ordering') or '').strip()
+        if ordering in allowed_ordering:
+            return qs.order_by(ordering, 'course_code')
+        return qs.order_by('course_code', 'department_code', 'year', 'semester')
+
+    def list(self, request, *args, **kwargs):
+        if request.query_params.get('all') == 'true':
+            serializer = self.get_serializer(self.get_queryset(), many=True)
+            return Response({'results': serializer.data, 'count': len(serializer.data)})
+        return super().list(request, *args, **kwargs)
+
+    def post(self, request):
+        course_id = request.data.get('course') or request.data.get('course_id')
+        if not course_id:
+            return Response(
+                {'detail': 'Please select a valid Course Code.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        course = CourseMaster.objects.filter(pk=course_id).first()
+        if course is None:
+            return Response(
+                {'detail': 'Selected course does not exist.'},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+
+        qp_file = request.FILES.get('question_paper')
+        key_file = request.FILES.get('answer_key')
+        try:
+            _, created = upsert_course_material(
+                course=course,
+                question_paper_file=qp_file,
+                answer_key_file=key_file,
+                user=request.user,
+            )
+        except ValueError as exc:
+            return Response({'detail': str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+
+        payload = _serialize_course_material_overview(course.id)
+        return Response(
+            payload,
+            status=status.HTTP_201_CREATED if created else status.HTTP_200_OK,
+        )
+
+
+class CourseMaterialDetailView(APIView):
+    """Retrieve, replace, or delete a CourseQuestionMaterial record (Admin only)."""
+
+    permission_classes = [IsAdminRole]
+    parser_classes = [MultiPartParser, FormParser]
+
+    def get(self, request, pk: int):
+        material = get_object_or_404(CourseQuestionMaterial, pk=pk)
+        return Response(_serialize_course_material_overview(material.course_id))
+
+    def patch(self, request, pk: int):
+        material = get_object_or_404(
+            CourseQuestionMaterial.objects.select_related('course'),
+            pk=pk,
+        )
+        qp_file = request.FILES.get('question_paper')
+        key_file = request.FILES.get('answer_key')
+        try:
+            upsert_course_material(
+                course=material.course,
+                question_paper_file=qp_file,
+                answer_key_file=key_file,
+                user=request.user,
+            )
+        except ValueError as exc:
+            return Response({'detail': str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+
+        return Response(_serialize_course_material_overview(material.course_id), status=status.HTTP_200_OK)
+
+    def delete(self, request, pk: int):
+        material = get_object_or_404(CourseQuestionMaterial, pk=pk)
+        delete_entire_course_material(material=material)
+        return Response(status=status.HTTP_204_NO_CONTENT)
+
+
+class CourseMaterialDocumentView(APIView):
+    """Serve (Admin or assigned Examiner) or delete (Admin only) a single QP / Answer Key PDF."""
+
+    def get_permissions(self):
+        if self.request.method == 'DELETE':
+            return [IsAdminRole()]
+        return [IsAuthenticated()]
+
+    def _validate_doc_type(self, doc_type: str) -> bool:
+        return doc_type in COURSE_MATERIAL_DOC_LABELS
+
+    def get(self, request, pk: int, doc_type: str):
+        if not self._validate_doc_type(doc_type):
+            return Response({'detail': 'Invalid document type.'}, status=status.HTTP_404_NOT_FOUND)
+
+        material = get_object_or_404(
+            CourseQuestionMaterial.objects.select_related('course'),
+            pk=pk,
+        )
+        user = request.user
+        is_admin = getattr(user, 'role', None) == 'ADMIN' or user.is_superuser
+        if not is_admin:
+            is_examiner = getattr(user, 'role', None) == 'EXAMINER'
+            if not is_examiner or not is_examiner_assigned_to_course(user, material.course_id):
+                return Response(
+                    {'detail': 'You are not assigned to access materials for this course.'},
+                    status=status.HTTP_403_FORBIDDEN,
+                )
+
+        if doc_type == CourseQuestionMaterial.DocumentType.QUESTION_PAPER:
+            file_field = material.question_paper_file
+            original_name = material.question_paper_original_filename
+            label = 'Question Paper'
+        else:
+            file_field = material.answer_key_file
+            original_name = material.answer_key_original_filename
+            label = 'Answer Key'
+
+        if not file_field or not file_field.name:
+            return Response(
+                {'detail': f'{label} has not been uploaded for this course.'},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+
+        if not file_field.storage.exists(file_field.name):
+            return Response(
+                {'detail': f'{label} file is missing on server.'},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+
+        raw_name = original_name or f'{material.course.course_code}_{doc_type}.pdf'
+        safe_name = Path(raw_name).name.replace('"', '').replace('\r', '').replace('\n', '').strip()
+        if not safe_name:
+            safe_name = f'{material.course.course_code}_{doc_type}.pdf'
+
+        download_flag = (request.query_params.get('download') or '').strip().lower() in ('1', 'true', 'yes')
+        disposition = 'attachment' if download_flag else 'inline'
+
+        response = FileResponse(file_field.open('rb'), content_type='application/pdf')
+        response['Content-Disposition'] = f'{disposition}; filename="{safe_name}"'
+        response['X-Content-Type-Options'] = 'nosniff'
+        response['Cache-Control'] = 'private, no-store'
+        return response
+
+    def delete(self, request, pk: int, doc_type: str):
+        if not self._validate_doc_type(doc_type):
+            return Response({'detail': 'Invalid document type.'}, status=status.HTTP_404_NOT_FOUND)
+
+        material = get_object_or_404(CourseQuestionMaterial, pk=pk)
+        try:
+            result = delete_course_material_document(material=material, doc_type=doc_type)
+        except ValueError as exc:
+            return Response({'detail': str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+
+        return Response(
+            {
+                **result,
+                'course_material': _serialize_course_material_overview(result['course_id']),
+            },
+            status=status.HTTP_200_OK,
+        )
+
+
+class ExaminerCourseMaterialsView(APIView):
+    """Return Question Papers and Answer Keys for courses actively assigned to the logged-in Examiner."""
+
+    permission_classes = [IsExaminerRole | IsAdminRole]
+
+    def get(self, request):
+        user = request.user
+        active_assignments = (
+            get_examiner_active_assignments_queryset(user)
+            .select_related('packet', 'packet__course')
+        )
+
+        course_stats: dict[int, dict] = {}
+        for assignment in active_assignments:
+            cid = assignment.packet.course_id
+            entry = course_stats.setdefault(cid, {'scripts_count': 0, 'packets': set()})
+            entry['scripts_count'] += 1
+            entry['packets'].add(assignment.packet.packet_number)
+
+        courses_qs = _course_material_queryset().filter(id__in=course_stats.keys())
+        search = (request.query_params.get('search') or '').strip()
+        if search:
+            courses_qs = courses_qs.filter(
+                Q(course_code__icontains=search)
+                | Q(course_title__icontains=search)
+                | Q(department_code__icontains=search)
+            )
+
+        availability = (request.query_params.get('availability') or '').strip().upper()
+        has_qp_q = Q(question_material__question_paper_file__isnull=False) & ~Q(
+            question_material__question_paper_file=''
+        )
+        has_key_q = Q(question_material__answer_key_file__isnull=False) & ~Q(
+            question_material__answer_key_file=''
+        )
+        if availability in ('READY', 'COMPLETE'):
+            courses_qs = courses_qs.filter(has_qp_q & has_key_q)
+        elif availability == 'PARTIAL':
+            courses_qs = courses_qs.filter((has_qp_q & ~has_key_q) | (~has_qp_q & has_key_q))
+        elif availability == 'NOT_UPLOADED':
+            courses_qs = courses_qs.filter(Q(question_material__isnull=True) | (~has_qp_q & ~has_key_q))
+        elif availability == 'MISSING':
+            courses_qs = courses_qs.filter(Q(question_material__isnull=True) | ~has_qp_q | ~has_key_q)
+        elif availability == 'AVAILABLE':
+            courses_qs = courses_qs.filter(has_qp_q | has_key_q)
+
+        courses = list(courses_qs.order_by('course_code', 'department_code', 'year', 'semester'))
+        for course_obj in courses:
+            stats = course_stats.get(course_obj.id, {'scripts_count': 0, 'packets': set()})
+            course_obj.assigned_scripts_count = stats['scripts_count']
+            course_obj.assigned_packet_numbers = sorted(stats['packets'])
+
+        serialized = CourseMaterialOverviewSerializer(courses, many=True).data
+        staff_profile = getattr(user, 'staff_master', None)
+        return Response({
+            'examiner': {
+                'username': user.username,
+                'staff_id': staff_profile.staff_id if staff_profile else None,
+                'staff_name': staff_profile.staff_name if staff_profile else user.get_full_name() or user.username,
+                'department_code': staff_profile.department_code if staff_profile else None,
+            },
+            'count': len(serialized),
+            'results': serialized,
+        })

@@ -304,7 +304,7 @@ def _build_reports_payload(params) -> dict:
         active_list = getattr(script, 'active_assignments_list', [])
         active = active_list[0] if active_list else None
         try:
-            grand_total = str(script.evaluation_summary.grand_total)
+            grand_total = int(script.evaluation_summary.grand_total)
         except EvaluationSummary.DoesNotExist:
             grand_total = None
 
@@ -479,7 +479,11 @@ class ReportsExportExcelView(APIView):
             ],
             [
                 [
-                    c['course_code'], c['course_title'], c['department_code'], c['year'], c['semester'],
+                    c['course_code'],
+                    c['course_title'],
+                    c['department_code'],
+                    c['year'] if c['year'] is not None else '-',
+                    c['semester'] if c['semester'] is not None else '-',
                     c['packets_count'], c['registered_students'], c['expected_scripts'],
                     c['uploaded_scripts'], c['pending_uploads'], c['assigned_scripts'],
                     c['unassigned_scripts'], c['submitted_scripts'],
@@ -500,7 +504,8 @@ class ReportsExportExcelView(APIView):
                     s['register_number'], s['packet_number'], s['course_code'], s['department_code'],
                     s['filename'], 'Assigned' if s['is_assigned'] else 'Unassigned',
                     f"{s['assigned_staff_id']} - {s['assigned_staff_name']}" if s['is_assigned'] else '-',
-                    s['evaluation_status'], s['grand_total'] or '-',
+                    s['evaluation_status'],
+                    s['grand_total'] if s['grand_total'] is not None else '-',
                 ]
                 for s in payload['script_allocations']
             ],

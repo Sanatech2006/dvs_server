@@ -140,8 +140,9 @@ SIMPLE_JWT = {
 
 CORS_ALLOWED_ORIGINS = get_env_list(
     'CORS_ALLOWED_ORIGINS',
-    'http://192.168.10.38:3007,http://localhost:3007,http://127.0.0.1:3007',
+    'http://localhost:5173,http://127.0.0.1:5173',
 )
+CORS_EXPOSE_HEADERS = ['Content-Disposition']
 
 LOGGING = {
     'version': 1,

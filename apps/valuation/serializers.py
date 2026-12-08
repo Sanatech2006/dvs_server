@@ -1,12 +1,12 @@
 """Serializers for valuation templates, packets, answer scripts, assignments, and marks."""
-from decimal import Decimal
-
 from django.db import transaction
 from rest_framework import serializers
 
+from apps.academics.models import CourseMaster
 from apps.valuation.models import (
     AnswerScriptUpload,
     AuditLog,
+    CourseQuestionMaterial,
     EvaluationSummary,
     ExaminerAssignment,
     PacketMaster,
@@ -17,8 +17,25 @@ from apps.valuation.models import (
 from apps.valuation.services import validate_packet_payload
 
 
+class WholeNumberField(serializers.IntegerField):
+    """Integer field that strictly rejects decimal values and fractional strings."""
+
+    default_error_messages = {
+        'invalid': 'Marks must be a whole number without decimal places.',
+    }
+
+    def to_internal_value(self, data):
+        if isinstance(data, (bool, float)):
+            self.fail('invalid')
+        if isinstance(data, str) and '.' in data:
+            self.fail('invalid')
+        return super().to_internal_value(data)
+
+
 class QuestionTemplateDetailSerializer(serializers.ModelSerializer):
     """Serializer for individual question rows within a marking template."""
+
+    marks_per_question = WholeNumberField(min_value=1)
 
     class Meta:
         model = QuestionTemplateDetail
@@ -36,6 +53,7 @@ class QuestionTemplateDetailSerializer(serializers.ModelSerializer):
 class QuestionTemplateMasterSerializer(serializers.ModelSerializer):
     """Serializer for QuestionTemplateMaster with nested question details."""
 
+    total_marks = WholeNumberField(min_value=1)
     details = QuestionTemplateDetailSerializer(many=True, required=False)
     packets_count = serializers.SerializerMethodField()
 
@@ -70,7 +88,7 @@ class QuestionTemplateMasterSerializer(serializers.ModelSerializer):
                 if q_num.lower() in seen_q:
                     raise serializers.ValidationError({'details': f"Duplicate question number '{q_num}'."})
                 seen_q.add(q_num.lower())
-                if Decimal(item['marks_per_question']) <= Decimal('0.00'):
+                if int(item['marks_per_question']) <= 0:
                     raise serializers.ValidationError({'details': f'Marks for {q_num} must be greater than zero.'})
         return attrs
 
@@ -120,8 +138,8 @@ class PacketMasterSerializer(serializers.ModelSerializer):
     course_code = serializers.CharField(source='course.course_code', read_only=True)
     course_title = serializers.CharField(source='course.course_title', read_only=True)
     department_code = serializers.CharField(source='course.department_code', read_only=True)
-    year = serializers.IntegerField(source='course.year', read_only=True)
-    semester = serializers.IntegerField(source='course.semester', read_only=True)
+    year = serializers.IntegerField(source='course.year', read_only=True, allow_null=True)
+    semester = serializers.IntegerField(source='course.semester', read_only=True, allow_null=True)
     template_name = serializers.CharField(source='template.template_name', read_only=True)
     examination_name = serializers.SerializerMethodField()
     uploaded_count = serializers.SerializerMethodField()
@@ -283,10 +301,10 @@ class AnswerScriptUploadSerializer(serializers.ModelSerializer):
             'assigned_at': active.assigned_at,
         }
 
-    def get_grand_total(self, obj: AnswerScriptUpload) -> str | None:
+    def get_grand_total(self, obj: AnswerScriptUpload) -> int | None:
         try:
             summary = obj.evaluation_summary
-            return str(summary.grand_total)
+            return int(summary.grand_total)
         except EvaluationSummary.DoesNotExist:
             return None
 
@@ -355,13 +373,117 @@ class StudentMarkSerializer(serializers.ModelSerializer):
 
     question_number = serializers.CharField(source='template_detail.question_number', read_only=True)
     category = serializers.CharField(source='template_detail.category', read_only=True)
-    max_marks = serializers.DecimalField(
+    max_marks = serializers.IntegerField(
         source='template_detail.marks_per_question',
-        max_digits=5,
-        decimal_places=2,
         read_only=True,
     )
+    marks_obtained = WholeNumberField(min_value=0)
 
     class Meta:
         model = StudentMark
         fields = ['id', 'template_detail', 'question_number', 'category', 'max_marks', 'marks_obtained']
+
+
+class CourseMaterialOverviewSerializer(serializers.ModelSerializer):
+    """Serialize a CourseMaster row alongside its uploaded Question Paper & Answer Key metadata."""
+
+    course_id = serializers.IntegerField(source='id', read_only=True)
+    material_id = serializers.SerializerMethodField()
+    has_question_paper = serializers.SerializerMethodField()
+    has_answer_key = serializers.SerializerMethodField()
+    upload_status = serializers.SerializerMethodField()
+    question_paper = serializers.SerializerMethodField()
+    answer_key = serializers.SerializerMethodField()
+    assigned_scripts_count = serializers.SerializerMethodField()
+    packet_numbers = serializers.SerializerMethodField()
+    material_updated_at = serializers.SerializerMethodField()
+
+    class Meta:
+        model = CourseMaster
+        fields = [
+            'id',
+            'course_id',
+            'material_id',
+            'course_code',
+            'course_title',
+            'department_code',
+            'year',
+            'semester',
+            'has_question_paper',
+            'has_answer_key',
+            'upload_status',
+            'question_paper',
+            'answer_key',
+            'assigned_scripts_count',
+            'packet_numbers',
+            'material_updated_at',
+            'created_at',
+            'updated_at',
+        ]
+
+    def _get_material(self, obj: CourseMaster) -> CourseQuestionMaterial | None:
+        try:
+            return obj.question_material
+        except CourseQuestionMaterial.DoesNotExist:
+            return None
+
+    def get_material_id(self, obj: CourseMaster) -> int | None:
+        material = self._get_material(obj)
+        return material.id if material else None
+
+    def get_has_question_paper(self, obj: CourseMaster) -> bool:
+        material = self._get_material(obj)
+        return bool(material and material.question_paper_file)
+
+    def get_has_answer_key(self, obj: CourseMaster) -> bool:
+        material = self._get_material(obj)
+        return bool(material and material.answer_key_file)
+
+    def get_upload_status(self, obj: CourseMaster) -> str:
+        has_qp = self.get_has_question_paper(obj)
+        has_key = self.get_has_answer_key(obj)
+        if has_qp and has_key:
+            return 'COMPLETE'
+        if has_qp or has_key:
+            return 'PARTIAL'
+        return 'NOT_UPLOADED'
+
+    def get_question_paper(self, obj: CourseMaster) -> dict | None:
+        material = self._get_material(obj)
+        if not material or not material.question_paper_file:
+            return None
+        return {
+            'filename': material.question_paper_original_filename or material.question_paper_file.name.split('/')[-1],
+            'file_size_bytes': int(material.question_paper_size_bytes or 0),
+            'uploaded_at': material.question_paper_uploaded_at,
+            'uploaded_by_username': (
+                material.question_paper_uploaded_by.username
+                if material.question_paper_uploaded_by
+                else None
+            ),
+        }
+
+    def get_answer_key(self, obj: CourseMaster) -> dict | None:
+        material = self._get_material(obj)
+        if not material or not material.answer_key_file:
+            return None
+        return {
+            'filename': material.answer_key_original_filename or material.answer_key_file.name.split('/')[-1],
+            'file_size_bytes': int(material.answer_key_size_bytes or 0),
+            'uploaded_at': material.answer_key_uploaded_at,
+            'uploaded_by_username': (
+                material.answer_key_uploaded_by.username
+                if material.answer_key_uploaded_by
+                else None
+            ),
+        }
+
+    def get_assigned_scripts_count(self, obj: CourseMaster) -> int | None:
+        return getattr(obj, 'assigned_scripts_count', None)
+
+    def get_packet_numbers(self, obj: CourseMaster) -> list[str] | None:
+        return getattr(obj, 'assigned_packet_numbers', None)
+
+    def get_material_updated_at(self, obj: CourseMaster):
+        material = self._get_material(obj)
+        return material.updated_at if material else None

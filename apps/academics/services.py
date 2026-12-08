@@ -32,16 +32,16 @@ COURSE_TEMPLATE_COLUMNS = [
     },
     {
         'name': 'year',
-        'required': True,
-        'description': 'Academic year as a whole integer between 1 and 6.',
+        'required': False,
+        'description': 'Optional academic year as a whole integer between 1 and 6.',
         'example': '2',
         'width': 14,
         'text_format': False,
     },
     {
         'name': 'semester',
-        'required': True,
-        'description': 'Semester number as a whole integer between 1 and 12.',
+        'required': False,
+        'description': 'Optional semester number as a whole integer between 1 and 12.',
         'example': '4',
         'width': 14,
         'text_format': False,
@@ -98,10 +98,25 @@ STUDENT_HEADER_ALIASES = {
 }
 
 
-def _parse_positive_int(raw: Any, field_label: str, min_val: int, max_val: int) -> tuple[int | None, str | None]:
-    text = str(raw or '').strip()
+def _parse_positive_int(
+    raw: Any,
+    field_label: str,
+    min_val: int,
+    max_val: int,
+    *,
+    required: bool = True,
+) -> tuple[int | None, str | None]:
+    if raw is None:
+        text = ''
+    elif isinstance(raw, bool):
+        return None, f"{field_label} must be a valid integer (received '{raw}')."
+    else:
+        text = str(raw).strip()
+
     if text == '':
-        return None, f'{field_label} is required.'
+        if required:
+            return None, f'{field_label} is required.'
+        return None, None
     try:
         # Reject non-integer floats like "1.5"
         if '.' in text:
@@ -119,11 +134,20 @@ def _parse_positive_int(raw: Any, field_label: str, min_val: int, max_val: int) 
     return val, None
 
 
+def _format_course_scope(department_code: str, year_val: int | None, sem_val: int | None) -> str:
+    parts = [department_code]
+    if year_val is not None:
+        parts.append(f'Year {year_val}')
+    if sem_val is not None:
+        parts.append(f'Sem {sem_val}')
+    return ', '.join(parts)
+
+
 def validate_course_payload(
     raw_data: dict[str, Any],
     *,
     instance: CourseMaster | None = None,
-    seen_keys: dict[tuple[str, str, int, int], int] | None = None,
+    seen_keys: dict[tuple[str, str, int | None, int | None], int] | None = None,
     row_number: int | None = None,
 ) -> tuple[dict[str, Any], dict[str, list[str]]]:
     """Validate CourseMaster payload consistently across manual creation and Excel bulk import."""
@@ -148,15 +172,15 @@ def validate_course_payload(
     elif len(department_code) > 50:
         errors.setdefault('department_code', []).append('Department Code must be at most 50 characters.')
 
-    year_val, year_err = _parse_positive_int(raw_data.get('year'), 'Year', 1, 6)
+    year_val, year_err = _parse_positive_int(raw_data.get('year'), 'Year', 1, 6, required=False)
     if year_err:
         errors.setdefault('year', []).append(year_err)
 
-    sem_val, sem_err = _parse_positive_int(raw_data.get('semester'), 'Semester', 1, 12)
+    sem_val, sem_err = _parse_positive_int(raw_data.get('semester'), 'Semester', 1, 12, required=False)
     if sem_err:
         errors.setdefault('semester', []).append(sem_err)
 
-    if course_code and department_code and year_val is not None and sem_val is not None:
+    if course_code and department_code and not errors.get('year') and not errors.get('semester'):
         dup_qs = CourseMaster.objects.filter(
             course_code__iexact=course_code,
             department_code__iexact=department_code,
@@ -165,16 +189,17 @@ def validate_course_payload(
         )
         if instance is not None:
             dup_qs = dup_qs.exclude(pk=instance.pk)
+        scope_label = _format_course_scope(department_code, year_val, sem_val)
         if dup_qs.exists():
             errors.setdefault('course_code', []).append(
-                f"Duplicate course: '{course_code}' ({department_code}, Year {year_val}, Sem {sem_val}) already exists."
+                f"Duplicate course: '{course_code}' ({scope_label}) already exists."
             )
 
         if seen_keys is not None:
             batch_key = (course_code.lower(), department_code.lower(), year_val, sem_val)
             if batch_key in seen_keys:
                 errors.setdefault('course_code', []).append(
-                    f"Duplicate course in file: '{course_code}' ({department_code}, Year {year_val}, Sem {sem_val}) "
+                    f"Duplicate course in file: '{course_code}' ({scope_label}) "
                     f"already appears on row {seen_keys[batch_key]}."
                 )
             elif row_number is not None and not errors:

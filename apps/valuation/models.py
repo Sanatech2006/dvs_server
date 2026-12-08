@@ -1,5 +1,7 @@
-"""Valuation domain models (templates, packets, assignments, marks, audits) for DVS."""
-from decimal import Decimal
+"""Valuation domain models (templates, packets, assignments, marks, audits, course materials) for DVS."""
+import re
+import uuid
+from pathlib import Path
 
 from django.conf import settings
 from django.core.exceptions import ValidationError
@@ -10,15 +12,32 @@ from django.utils import timezone
 from apps.core.models import TimeStampedModel
 
 
+def _build_course_material_upload_path(subdir: str, filename: str) -> str:
+    """Build a non-guessable, date-partitioned storage path for course PDF materials."""
+    now = timezone.now()
+    safe_stem = Path(filename or 'document.pdf').stem.strip()
+    safe_stem = re.sub(r'[^A-Za-z0-9._-]+', '_', safe_stem).strip('._-') or 'document'
+    token = uuid.uuid4().hex[:12]
+    return f'{subdir}/{now:%Y/%m}/{token}_{safe_stem[:60]}.pdf'
+
+
+def question_paper_upload_path(instance, filename: str) -> str:
+    """Upload path callable for CourseQuestionMaterial question paper PDFs."""
+    return _build_course_material_upload_path('question_papers', filename)
+
+
+def answer_key_upload_path(instance, filename: str) -> str:
+    """Upload path callable for CourseQuestionMaterial answer key PDFs."""
+    return _build_course_material_upload_path('answer_keys', filename)
+
+
 class QuestionTemplateMaster(TimeStampedModel):
     """Master definition of a question paper marking pattern."""
 
     template_name = models.CharField(max_length=150, unique=True)
     description = models.TextField(blank=True, default='')
-    total_marks = models.DecimalField(
-        max_digits=6,
-        decimal_places=2,
-        validators=[MinValueValidator(Decimal('0.01'))],
+    total_marks = models.PositiveIntegerField(
+        validators=[MinValueValidator(1)],
     )
     is_active = models.BooleanField(default=True)
 
@@ -44,10 +63,8 @@ class QuestionTemplateDetail(models.Model):
     )
     question_number = models.CharField(max_length=20)
     category = models.CharField(max_length=10, choices=Category.choices)
-    marks_per_question = models.DecimalField(
-        max_digits=5,
-        decimal_places=2,
-        validators=[MinValueValidator(Decimal('0.01'))],
+    marks_per_question = models.PositiveIntegerField(
+        validators=[MinValueValidator(1)],
     )
     display_order = models.PositiveIntegerField()
     is_compulsory = models.BooleanField(default=True)
@@ -61,7 +78,7 @@ class QuestionTemplateDetail(models.Model):
                 name='uq_template_question_number',
             ),
             models.CheckConstraint(
-                condition=models.Q(marks_per_question__gt=Decimal('0.00')),
+                condition=models.Q(marks_per_question__gt=0),
                 name='chk_template_detail_marks_gt_zero',
             ),
         ]
@@ -275,10 +292,8 @@ class StudentMark(models.Model):
         on_delete=models.PROTECT,
         related_name='student_marks',
     )
-    marks_obtained = models.DecimalField(
-        max_digits=5,
-        decimal_places=2,
-        validators=[MinValueValidator(Decimal('0.00'))],
+    marks_obtained = models.PositiveIntegerField(
+        validators=[MinValueValidator(0)],
     )
     entered_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
@@ -291,7 +306,7 @@ class StudentMark(models.Model):
                 name='uq_student_mark_script_detail',
             ),
             models.CheckConstraint(
-                condition=models.Q(marks_obtained__gte=Decimal('0.00')),
+                condition=models.Q(marks_obtained__gte=0),
                 name='chk_student_mark_non_negative',
             ),
         ]
@@ -322,10 +337,10 @@ class EvaluationSummary(models.Model):
         on_delete=models.CASCADE,
         related_name='evaluation_summary',
     )
-    lot_total = models.DecimalField(max_digits=6, decimal_places=2, default=Decimal('0.00'))
-    mot_total = models.DecimalField(max_digits=6, decimal_places=2, default=Decimal('0.00'))
-    hot_total = models.DecimalField(max_digits=6, decimal_places=2, default=Decimal('0.00'))
-    grand_total = models.DecimalField(max_digits=6, decimal_places=2, default=Decimal('0.00'))
+    lot_total = models.PositiveIntegerField(default=0)
+    mot_total = models.PositiveIntegerField(default=0)
+    hot_total = models.PositiveIntegerField(default=0)
+    grand_total = models.PositiveIntegerField(default=0)
     submitted_at = models.DateTimeField(null=True, blank=True)
     updated_at = models.DateTimeField(auto_now=True)
 
@@ -370,3 +385,67 @@ class AuditLog(models.Model):
 
     def __str__(self) -> str:
         return f'{self.answer_script_id} - {self.action} @ {self.timestamp}'
+
+
+class CourseQuestionMaterial(TimeStampedModel):
+    """Per-course Question Paper and Answer Key PDFs uploaded by Admin for assigned Examiners."""
+
+    class DocumentType(models.TextChoices):
+        QUESTION_PAPER = 'question_paper', 'Question Paper'
+        ANSWER_KEY = 'answer_key', 'Answer Key'
+
+    course = models.OneToOneField(
+        'academics.CourseMaster',
+        on_delete=models.PROTECT,
+        related_name='question_material',
+    )
+    question_paper_file = models.FileField(
+        upload_to=question_paper_upload_path,
+        max_length=255,
+        null=True,
+        blank=True,
+        validators=[FileExtensionValidator(allowed_extensions=['pdf'])],
+    )
+    question_paper_original_filename = models.CharField(max_length=255, blank=True, default='')
+    question_paper_size_bytes = models.PositiveIntegerField(default=0)
+    question_paper_uploaded_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='uploaded_question_papers',
+    )
+    question_paper_uploaded_at = models.DateTimeField(null=True, blank=True)
+
+    answer_key_file = models.FileField(
+        upload_to=answer_key_upload_path,
+        max_length=255,
+        null=True,
+        blank=True,
+        validators=[FileExtensionValidator(allowed_extensions=['pdf'])],
+    )
+    answer_key_original_filename = models.CharField(max_length=255, blank=True, default='')
+    answer_key_size_bytes = models.PositiveIntegerField(default=0)
+    answer_key_uploaded_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='uploaded_answer_keys',
+    )
+    answer_key_uploaded_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        db_table = 'course_question_material'
+        ordering = ['course__course_code', 'course__department_code']
+
+    @property
+    def has_question_paper(self) -> bool:
+        return bool(self.question_paper_file)
+
+    @property
+    def has_answer_key(self) -> bool:
+        return bool(self.answer_key_file)
+
+    def __str__(self) -> str:
+        return f'{self.course.course_code} - Question Paper & Answer Key'

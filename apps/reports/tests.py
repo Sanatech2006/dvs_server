@@ -2,7 +2,6 @@
 import io
 import shutil
 import tempfile
-from decimal import Decimal
 from pathlib import Path
 
 from django.contrib.auth import get_user_model
@@ -166,20 +165,37 @@ class EndToEndWorkflowTests(APITestCase):
         cs301 = CourseMaster.objects.get(course_code='CS301')
         ec201 = CourseMaster.objects.get(course_code='EC201')
 
-        # 4. Question Template + Packets
+        # 4. Question Template + Packets (reject decimal marks, accept whole numbers)
+        bad_tpl = self.client.post(
+            '/api/v1/valuation/templates/',
+            {
+                'template_name': 'Bad Decimal Pattern',
+                'total_marks': '50.00',
+                'details': [
+                    {'question_number': 'Q1', 'category': 'LOT', 'marks_per_question': '20.5', 'display_order': 1, 'is_compulsory': True},
+                ],
+            },
+            format='json',
+        )
+        self.assertEqual(bad_tpl.status_code, status.HTTP_400_BAD_REQUEST)
+
         tpl_res = self.client.post(
             '/api/v1/valuation/templates/',
             {
                 'template_name': '50 Marks Pattern',
-                'total_marks': '50.00',
+                'total_marks': 50,
                 'details': [
-                    {'question_number': 'Q1', 'category': 'LOT', 'marks_per_question': '20.00', 'display_order': 1, 'is_compulsory': True},
-                    {'question_number': 'Q2', 'category': 'HOT', 'marks_per_question': '30.00', 'display_order': 2, 'is_compulsory': True},
+                    {'question_number': 'Q1', 'category': 'LOT', 'marks_per_question': 20, 'display_order': 1, 'is_compulsory': True},
+                    {'question_number': 'Q2', 'category': 'HOT', 'marks_per_question': 30, 'display_order': 2, 'is_compulsory': True},
                 ],
             },
             format='json',
         )
         self.assertEqual(tpl_res.status_code, status.HTTP_201_CREATED, tpl_res.data)
+        self.assertIs(type(tpl_res.data['total_marks']), int)
+        self.assertEqual(tpl_res.data['total_marks'], 50)
+        self.assertIs(type(tpl_res.data['details'][0]['marks_per_question']), int)
+        self.assertEqual(tpl_res.data['details'][0]['marks_per_question'], 20)
         tpl_id = tpl_res.data['id']
 
         pkt1 = PacketMaster.objects.create(
@@ -366,18 +382,34 @@ class EndToEndWorkflowTests(APITestCase):
         forbidden_res = self.client.get(f'/api/v1/valuation/examiner/scripts/{s2.id}/')
         self.assertEqual(forbidden_res.status_code, status.HTTP_403_FORBIDDEN)
 
-        # Evaluate s1 and submit marks
+        # Evaluate s1 and submit marks (reject decimal marks, accept whole numbers)
         detail_res = self.client.get(f'/api/v1/valuation/examiner/scripts/{s1.id}/')
         self.assertEqual(detail_res.status_code, status.HTTP_200_OK)
+        self.assertIs(type(detail_res.data['total_marks']), int)
+        self.assertEqual(detail_res.data['total_marks'], 50)
+        self.assertIs(type(detail_res.data['summary']['grand_total']), int)
         q1_id = detail_res.data['questions'][0]['id']
         q2_id = detail_res.data['questions'][1]['id']
+
+        bad_eval = self.client.post(
+            f'/api/v1/valuation/examiner/scripts/{s1.id}/',
+            {
+                'marks': [
+                    {'template_detail_id': q1_id, 'marks_obtained': '18.50'},
+                    {'template_detail_id': q2_id, 'marks_obtained': 25},
+                ],
+                'submit': False,
+            },
+            format='json',
+        )
+        self.assertEqual(bad_eval.status_code, status.HTTP_400_BAD_REQUEST)
 
         eval_res = self.client.post(
             f'/api/v1/valuation/examiner/scripts/{s1.id}/',
             {
                 'marks': [
-                    {'template_detail_id': q1_id, 'marks_obtained': '18.00'},
-                    {'template_detail_id': q2_id, 'marks_obtained': '25.50'},
+                    {'template_detail_id': q1_id, 'marks_obtained': 18},
+                    {'template_detail_id': q2_id, 'marks_obtained': 25},
                 ],
                 'submit': True,
                 'remarks': 'Verified all answers',
@@ -385,9 +417,37 @@ class EndToEndWorkflowTests(APITestCase):
             format='json',
         )
         self.assertEqual(eval_res.status_code, status.HTTP_200_OK, eval_res.data)
-        self.assertEqual(eval_res.data['grand_total'], '43.50')
+        self.assertIs(type(eval_res.data['grand_total']), int)
+        self.assertEqual(eval_res.data['grand_total'], 43)
+        self.assertEqual(eval_res.data['lot_total'], 18)
+        self.assertEqual(eval_res.data['hot_total'], 25)
         self.assertEqual(eval_res.data['evaluation_status'], 'SUBMITTED')
         self.assertTrue(AuditLog.objects.filter(answer_script=s1, action=AuditLog.Action.SUBMITTED).exists())
+
+        ex_list_after = self.client.get('/api/v1/valuation/examiner/scripts/')
+        self.assertEqual(ex_list_after.status_code, status.HTTP_200_OK)
+        s1_row = next(r for r in ex_list_after.data['results'] if r['answer_script_id'] == s1.id)
+        self.assertIs(type(s1_row['grand_total']), int)
+        self.assertEqual(s1_row['grand_total'], 43)
+        self.assertIs(type(s1_row['total_marks']), int)
+        self.assertEqual(s1_row['total_marks'], 50)
+
+        # Save draft with 0 marks on 24CS004 to verify 0 renders as 0 (not '-' or null)
+        s4 = AnswerScriptUpload.objects.get(packet=pkt2, student__register_number='24CS004')
+        zero_eval = self.client.post(
+            f'/api/v1/valuation/examiner/scripts/{s4.id}/',
+            {
+                'marks': [
+                    {'template_detail_id': q1_id, 'marks_obtained': 0},
+                    {'template_detail_id': q2_id, 'marks_obtained': 0},
+                ],
+                'submit': False,
+            },
+            format='json',
+        )
+        self.assertEqual(zero_eval.status_code, status.HTTP_200_OK, zero_eval.data)
+        self.assertIs(type(zero_eval.data['grand_total']), int)
+        self.assertEqual(zero_eval.data['grand_total'], 0)
 
         # 9. Reports API verification (as Admin)
         self.client.credentials(HTTP_AUTHORIZATION=f'Bearer {admin_token}')
@@ -409,6 +469,27 @@ class EndToEndWorkflowTests(APITestCase):
         rep_wb = load_workbook(io.BytesIO(export_res.content))
         self.assertIn('Summary', rep_wb.sheetnames)
         self.assertIn('Packet Status', rep_wb.sheetnames)
+        script_ws = rep_wb['Script Allocations']
+        exported_marks_by_reg = {
+            row[0]: row[8]
+            for row in script_ws.iter_rows(min_row=2, values_only=True)
+        }
+        self.assertEqual(exported_marks_by_reg['24CS001'], 43)
+        self.assertEqual(exported_marks_by_reg['24CS004'], 0)
+        self.assertEqual(exported_marks_by_reg['24CS002'], '-')
+
+        # Verify integer grand_total in reports overview JSON
+        alloc_by_reg = {row['register_number']: row for row in rep_res.data['script_allocations']}
+        self.assertIs(type(alloc_by_reg['24CS001']['grand_total']), int)
+        self.assertEqual(alloc_by_reg['24CS001']['grand_total'], 43)
+        self.assertIs(type(alloc_by_reg['24CS004']['grand_total']), int)
+        self.assertEqual(alloc_by_reg['24CS004']['grand_total'], 0)
+        self.assertIsNone(alloc_by_reg['24CS002']['grand_total'])
+
+        # Verify template search and status filters
+        tpl_filter = self.client.get('/api/v1/valuation/templates/', {'search': '50 Marks', 'is_active': 'true'})
+        self.assertEqual(tpl_filter.status_code, status.HTTP_200_OK)
+        self.assertEqual(tpl_filter.data['count'], 1)
 
         pdf_rep_res = self.client.get('/api/v1/reports/export-pdf/')
         self.assertEqual(pdf_rep_res.status_code, status.HTTP_200_OK)

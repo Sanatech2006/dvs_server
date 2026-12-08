@@ -11,8 +11,8 @@ class CourseMaster(TimeStampedModel):
     course_code = models.CharField(max_length=50, db_index=True)
     course_title = models.CharField(max_length=255)
     department_code = models.CharField(max_length=50, db_index=True)
-    year = models.PositiveSmallIntegerField()
-    semester = models.PositiveSmallIntegerField()
+    year = models.PositiveSmallIntegerField(null=True, blank=True)
+    semester = models.PositiveSmallIntegerField(null=True, blank=True)
 
     class Meta:
         db_table = 'course_master'
@@ -22,12 +22,27 @@ class CourseMaster(TimeStampedModel):
                 fields=['course_code', 'department_code', 'year', 'semester'],
                 name='uq_course_code_dept_year_sem',
             ),
+            models.UniqueConstraint(
+                fields=['course_code', 'department_code'],
+                condition=models.Q(year__isnull=True, semester__isnull=True),
+                name='uq_course_code_dept_null_year_sem',
+            ),
+            models.UniqueConstraint(
+                fields=['course_code', 'department_code', 'semester'],
+                condition=models.Q(year__isnull=True, semester__isnull=False),
+                name='uq_course_code_dept_null_year',
+            ),
+            models.UniqueConstraint(
+                fields=['course_code', 'department_code', 'year'],
+                condition=models.Q(year__isnull=False, semester__isnull=True),
+                name='uq_course_code_dept_null_sem',
+            ),
             models.CheckConstraint(
-                condition=models.Q(year__gte=1),
+                condition=models.Q(year__isnull=True) | models.Q(year__gte=1),
                 name='chk_course_year_gte_one',
             ),
             models.CheckConstraint(
-                condition=models.Q(semester__gte=1),
+                condition=models.Q(semester__isnull=True) | models.Q(semester__gte=1),
                 name='chk_course_semester_gte_one',
             ),
         ]

@@ -10,9 +10,36 @@ from .services import (
 )
 
 
+class OptionalCourseIntField(serializers.IntegerField):
+    """Optional whole-integer field accepting omitted keys, null, or blank strings as None."""
+
+    def to_internal_value(self, data):
+        if data is None or (isinstance(data, str) and data.strip() == ''):
+            return None
+        if isinstance(data, bool):
+            self.fail('invalid')
+        if isinstance(data, float):
+            if not data.is_integer():
+                self.fail('invalid')
+            return int(data)
+        if isinstance(data, str):
+            text = data.strip()
+            if '.' in text:
+                try:
+                    num_float = float(text)
+                except ValueError:
+                    self.fail('invalid')
+                if not num_float.is_integer():
+                    self.fail('invalid')
+                return int(num_float)
+        return super().to_internal_value(data)
+
+
 class CourseMasterSerializer(serializers.ModelSerializer):
     """Serializer for CourseMaster with unified backend validation."""
 
+    year = OptionalCourseIntField(required=False, allow_null=True)
+    semester = OptionalCourseIntField(required=False, allow_null=True)
     packets_count = serializers.SerializerMethodField()
 
     class Meta:
@@ -29,6 +56,7 @@ class CourseMasterSerializer(serializers.ModelSerializer):
             'updated_at',
         ]
         read_only_fields = ['id', 'packets_count', 'created_at', 'updated_at']
+        validators = []
 
     def get_packets_count(self, obj: CourseMaster) -> int:
         if hasattr(obj, 'annotated_packets_count'):
@@ -36,12 +64,14 @@ class CourseMasterSerializer(serializers.ModelSerializer):
         return obj.packets.count()
 
     def validate(self, attrs):
+        fallback_year = self.instance.year if (self.instance and self.partial) else None
+        fallback_semester = self.instance.semester if (self.instance and self.partial) else None
         merged = {
             'course_code': attrs.get('course_code', self.instance.course_code if self.instance else ''),
             'course_title': attrs.get('course_title', self.instance.course_title if self.instance else ''),
             'department_code': attrs.get('department_code', self.instance.department_code if self.instance else ''),
-            'year': attrs.get('year', self.instance.year if self.instance else ''),
-            'semester': attrs.get('semester', self.instance.semester if self.instance else ''),
+            'year': attrs.get('year', fallback_year),
+            'semester': attrs.get('semester', fallback_semester),
         }
         cleaned, errors = validate_course_payload(merged, instance=self.instance)
         if errors:

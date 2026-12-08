@@ -50,6 +50,7 @@ PROD_NAME_PATTERN = re.compile(
     r'(?:^|[_\-.])(prod|production|live|staging|stage)(?:$|[_\-.])',
     re.IGNORECASE,
 )
+DEFAULT_SERVER_ADDRPORT = '127.0.0.1:8000'
 
 
 class SafetyCheckError(RuntimeError):
@@ -262,9 +263,10 @@ def validate_safety_and_read_config() -> dict[str, Any]:
     except ValueError as exc:
         raise SafetyCheckError(f"Invalid DB_PORT value '{raw_port}' in .env.") from exc
 
-    server_addrport = os.getenv('DEV_SERVER_ADDRPORT', '').strip()
-    if not server_addrport:
-        raise SafetyCheckError('DEV_SERVER_ADDRPORT is missing or empty in .env.')
+    server_addrport = (
+        os.getenv('DEV_SERVER_ADDRPORT', DEFAULT_SERVER_ADDRPORT).strip()
+        or DEFAULT_SERVER_ADDRPORT
+    )
 
     return {
         'settings_module': settings_module,
